@@ -1,0 +1,86 @@
+name: test
+
+# Per standards/github-actions.md, a library repo self-tests INCLUDING a failing case.
+# For a setup action the failure that matters is fail-closed: an install that silently
+# continues when verification is impossible is worse than none, because the green check
+# implies a guarantee that was never made.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  install:
+    name: installs and verifies
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+      - uses: ./
+      - name: crane is on PATH and functional
+        run: |
+          set -euo pipefail
+          command -v crane >/dev/null || { echo "::error::crane not on PATH"; exit 1; }
+          crane version
+          # prove it actually talks to a registry
+          crane digest gcr.io/distroless/static-debian12:nonroot
+          echo "✓ installed, verified, functional"
+
+  pinned-digest:
+    name: consumer-pinned digest accepted
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+      - uses: ./
+        with:
+          version: "0.21.8"
+          expected-sha256: 9a528bee5f3443a9b20a25b46040ed518384b07c470ad444028fdb2dcebd4056
+      - run: crane version
+
+  wrong-digest-rejected:
+    name: wrong digest must FAIL (fails closed)
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+      - id: setup
+        continue-on-error: true
+        uses: ./
+        with:
+          expected-sha256: "0000000000000000000000000000000000000000000000000000000000000000"
+      - name: Assert the install was refused
+        run: |
+          set -euo pipefail
+          [ "${{ steps.setup.outcome }}" = "failure" ] \
+            || { echo "::error::a mismatched checksum did NOT fail the install"; exit 1; }
+          command -v crane >/dev/null \
+            && { echo "::error::crane was installed despite a checksum mismatch"; exit 1; } || true
+          echo "✓ refused to install, and installed nothing"
+
+  missing-release-rejected:
+    name: unavailable version must FAIL (fails closed)
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+      - id: setup
+        continue-on-error: true
+        uses: ./
+        with:
+          version: "0.0.0-does-not-exist"
+      - name: Assert it failed rather than continuing
+        run: |
+          set -euo pipefail
+          [ "${{ steps.setup.outcome }}" = "failure" ] \
+            || { echo "::error::a nonexistent release did NOT fail the install"; exit 1; }
+          echo "✓ failed closed"

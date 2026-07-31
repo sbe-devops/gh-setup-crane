@@ -1,0 +1,79 @@
+name: Setup crane
+description: >-
+  Install a pinned crane (google/go-containerregistry) release, verified against the
+  project's published checksums. Fails closed when verification is not possible.
+
+# Per standards/github-actions.md, "Installing tools in workflows": crane ships no setup
+# action, so this is a tier-3 SBE gh-setup-<tool> action replacing an inline `curl`.
+#
+# ⚠️ Scope of the verification: checksums.txt ships from the SAME release as the archive, so
+# this proves INTEGRITY (intact download; an archive swapped without updating checksums.txt
+# is caught) — not PROVENANCE. Pass `expected-sha256` to pin the digest in your own repo,
+# which is the only form that detects an upstream artifact change.
+
+inputs:
+  version:
+    description: Release to install, without the leading "v" (e.g. 0.21.8).
+    required: false
+    default: "0.21.8"
+  expected-sha256:
+    description: >-
+      Optional. Expected SHA-256 of the platform archive, pinned in the CONSUMER's repo.
+      Checked INSTEAD of the upstream checksums.txt.
+    required: false
+    default: ""
+
+outputs:
+  version:
+    description: The crane version installed.
+    value: ${{ inputs.version }}
+
+runs:
+  using: composite
+  steps:
+    - name: Install crane (verified)
+      shell: bash
+      env:
+        VERSION: ${{ inputs.version }}
+        EXPECTED_SHA256: ${{ inputs.expected-sha256 }}
+      run: |
+        set -euo pipefail
+
+        # go-containerregistry uses GoReleaser naming: capitalised OS, x86_64 not amd64.
+        case "$(uname -m)" in
+          aarch64|arm64) arch=arm64 ;;
+          x86_64|amd64)  arch=x86_64 ;;
+          *) echo "::error::unsupported architecture: $(uname -m)"; exit 1 ;;
+        esac
+        case "$(uname -s)" in
+          Linux)  os=Linux ;;
+          Darwin) os=Darwin ;;
+          *) echo "::error::unsupported OS: $(uname -s)"; exit 1 ;;
+        esac
+
+        asset="go-containerregistry_${os}_${arch}.tar.gz"
+        base="https://github.com/google/go-containerregistry/releases/download/v${VERSION}"
+        work="$(mktemp -d)"; cd "$work"
+
+        echo "Downloading ${asset} (v${VERSION})"
+        curl -fsSL --retry 3 -o "$asset" "${base}/${asset}"
+
+        if [ -n "$EXPECTED_SHA256" ]; then
+          echo "${EXPECTED_SHA256}  ${asset}" > expected.sha256
+          sha256sum -c expected.sha256 \
+            || { echo "::error::checksum mismatch against the pinned expected-sha256 — refusing to install"; exit 1; }
+          echo "✓ verified against consumer-pinned SHA-256"
+        else
+          curl -fsSL --retry 3 -o checksums.txt "${base}/checksums.txt" \
+            || { echo "::error::could not fetch checksums.txt for v${VERSION} — failing closed rather than installing an unverified binary"; exit 1; }
+          [ -s checksums.txt ] || { echo "::error::checksums.txt is empty — failing closed"; exit 1; }
+          grep " ${asset}\$" checksums.txt > expected.sha256 \
+            || { echo "::error::no checksums.txt entry for ${asset} — failing closed"; exit 1; }
+          sha256sum -c expected.sha256 \
+            || { echo "::error::checksum mismatch for ${asset} — refusing to install"; exit 1; }
+          echo "✓ verified against the release checksums.txt (integrity, not provenance)"
+        fi
+
+        tar -xzf "$asset" crane
+        sudo install -m 0755 crane /usr/local/bin/crane
+        crane version
